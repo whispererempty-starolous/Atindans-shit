@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>School Attendance</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/tesseract.js/5.1.1/tesseract.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--fg:#1c1f24;--muted:#6b7280;--line:#d9dce1;--accent:#2563eb;--ok:#15803d;--warn:#b45309;--danger:#b91c1c}
+@media (prefers-color-scheme:dark){:root{--bg:#14161a;--card:#1f2228;--fg:#eceef2;--muted:#9aa1ad;--line:#3a3f48;--accent:#3b82f6;--ok:#4ade80;--warn:#fbbf24;--danger:#f87171}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:900px;margin:0 auto;padding:16px;display:grid;gap:14px}
+h1{font-size:1.4rem;margin:4px 0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;display:grid;gap:10px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.muted{color:var(--muted);font-size:.9rem}
+input,select,textarea{font:inherit;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg)}
+input[type=text]{flex:1;min-width:140px}
+textarea{width:100%;min-height:80px}
+button{font:inherit;padding:9px 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}
+button.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+button.danger{color:var(--danger)}
+button:disabled{opacity:.5}
+video{width:100%;border-radius:10px;background:#000;display:block}
+#status,#msg{min-height:1.3em;font-size:.95rem}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.err{color:var(--danger)}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:.92rem}
+th,td{padding:7px 8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+th{color:var(--muted);font-weight:600}
+td.c,th.c{text-align:center}
+</style>
+</head>
+<body>
+<main>
+  <h1>School Attendance</h1>
+
+  <section class="card">
+    <strong>1. Subjects</strong>
+    <div class="row">
+      <select id="subjectSelect"></select>
+      <input id="newSubject" type="text" placeholder="Add a subject, e.g. Biology">
+      <button id="addSubjectBtn">Add subject</button>
+      <button id="removeSubjectBtn" class="danger">Remove selected</button>
+    </div>
+    <div class="muted">Currently marking: <strong id="currentLabel"></strong></div>
+  </section>
+
+  <section class="card">
+    <strong>2. Student roster</strong>
+    <div class="muted">Import a CSV from Excel (first column ID, second column Name) or paste lines like <code>20231045,Juan Dela Cruz</code>.</div>
+    <input id="rosterFile" type="file" accept=".csv,text/csv">
+    <textarea id="rosterText" placeholder="20231045,Juan Dela Cruz&#10;20231046,Maria Santos"></textarea>
+    <div class="row">
+      <button id="importBtn">Import roster</button>
+      <span class="muted" id="rosterCount"></span>
+    </div>
+    <div id="rosterMsg" class="muted"></div>
+  </section>
+
+  <section class="card">
+    <strong>3. Scan ID</strong>
+    <video id="video" playsinline muted></video>
+    <canvas id="canvas" hidden></canvas>
+    <div class="row">
+      <button id="startBtn" class="primary">Start camera</button>
+      <button id="scanBtn" disabled>Scan ID</button>
+      <button id="stopBtn" disabled>Stop</button>
+    </div>
+    <div id="status" class="muted">Start the camera, then scan the ID. You can also type the ID below.</div>
+    <div class="row">
+      <input id="idInput" type="text" inputmode="numeric" placeholder="ID number">
+      <input id="nameInput" type="text" placeholder="Name (auto-filled from roster)">
+      <button id="markBtn" class="primary">Mark present</button>
+    </div>
+    <div id="msg" class="muted"></div>
+  </section>
+
+  <section class="card">
+    <div class="row" style="justify-content:space-between">
+      <strong>Today's attendance <span class="muted" id="dateLabel"></span></strong>
+      <div class="row">
+        <button id="copyBtn">Copy for Excel</button>
+        <button id="excelBtn" class="primary">Download Excel</button>
+        <button id="clearBtn" class="danger">Clear today</button>
+      </div>
+    </div>
+    <div class="scroll"><table><thead id="thead"></thead><tbody id="tbody"></tbody></table></div>
+    <div id="empty" class="muted">No attendance marked yet today.</div>
+  </section>
+</main>
+
+<script>
+const ID_REGEX = /\b\d{6,12}\b/g;   // adjust to your ID format
+const KEY = "school-attendance-v2";
+
+let data = { roster: {}, subjects: ["Math", "English", "Science"], current: "Math", records: [] };
+try { data = Object.assign(data, JSON.parse(localStorage.getItem(KEY)) || {}); } catch (e) {}
+
+const $ = id => document.getElementById(id);
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(data)); } catch (e) {} };
+const today = () => new Date().toLocaleDateString();
+const nowTime = () => new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const setText = (el, text, cls = "muted") => { el.className = cls; el.textContent = text; };
+
+/* ---------- Subjects ---------- */
+function renderSubjects() {
+  const sel = $("subjectSelect");
+  sel.innerHTML = "";
+  data.subjects.forEach(s => sel.add(new Option(s, s)));
+  if (!data.subjects.includes(data.current)) data.current = data.subjects[0] || "";
+  sel.value = data.current;
+  $("currentLabel").textContent = data.current || "(add a subject)";
+}
+$("subjectSelect").addEventListener("change", e => { data.current = e.target.value; save(); renderSubjects(); renderTable(); });
+$("addSubjectBtn").addEventListener("click", () => {
+  const name = $("newSubject").value.trim();
+  if (!name) return;
+  if (data.subjects.some(s => s.toLowerCase() === name.toLowerCase())) { setText($("msg"), "That subject already exists.", "warn"); return; }
+  data.subjects.push(name);
+  data.current = name;
+  $("newSubject").value = "";
+  save(); renderSubjects(); renderTable();
+});
+$("removeSubjectBtn").addEventListener("click", () => {
+  const s = data.current;
+  if (!s || !confirm("Remove subject \"" + s + "\"? Its saved records will stay in the export history only if you keep them.")) return;
+  data.subjects = data.subjects.filter(x => x !== s);
+  data.records = data.records.filter(r => r.subject !== s);
+  data.current = data.subjects[0] || "";
+  save(); renderSubjects(); renderTable();
+});
+
+/* ---------- Roster ---------- */
+function parseRoster(text) {
+  let count = 0;
+  text.split(/\r?\n/).forEach(line => {
+    const parts = line.split(/[,\t;]/).map(p => p.replace(/^"|"$/g, "").trim());
+    const id = parts[0], name = parts[1];
+    if (/^\d{4,}$/.test(id) && name) { data.roster[id] = name; count++; }
+  });
+  return count;
+}
+function updateRosterCount() { $("rosterCount").textContent = Object.keys(data.roster).length + " students in roster"; }
+$("importBtn").addEventListener("click", () => {
+  const n = parseRoster($("rosterText").value);
+  save(); updateRosterCount();
+  setText($("rosterMsg"), n ? "Added " + n + " student(s)." : "No valid lines found. Use ID,Name per line.", n ? "ok" : "err");
+});
+$("rosterFile").addEventListener("change", async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const n = parseRoster(await file.text());
+  save(); updateRosterCount();
+  setText($("rosterMsg"), n ? "Imported " + n + " student(s) from " + file.name + "." : "No valid rows in that file.", n ? "ok" : "err");
+});
+
+/* ---------- Camera and scanning ---------- */
+let stream = null, worker = null, busy = false;
+
+async function startCamera() {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false });
+    $("video").srcObject = stream;
+    await $("video").play();
+    $("scanBtn").disabled = false; $("stopBtn").disabled = false; $("startBtn").disabled = true;
+    setText($("status"), "Camera ready. Hold the ID steady and press Scan ID.", "ok");
+  } catch (err) {
+    setText($("status"), "Camera blocked: " + err.message + ". Allow camera access in the browser, or type the ID.", "err");
+  }
+}
+function stopCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; $("video").srcObject = null;
+  $("scanBtn").disabled = true; $("stopBtn").disabled = true; $("startBtn").disabled = false;
+  setText($("status"), "Camera stopped.");
+}
+function grab() {
+  const v = $("video"), c = $("canvas");
+  c.width = v.videoWidth; c.height = v.videoHeight;
+  c.getContext("2d", { willReadFrequently: true }).drawImage(v, 0, 0);
+  return c;
+}
+async function scan() {
+  if (!stream || busy) return;
+  busy = true; $("scanBtn").disabled = true;
+  setText($("status"), "Scanning...");
+  try {
+    const frame = grab();
+    if ("BarcodeDetector" in window) {
+      try {
+        const codes = await new BarcodeDetector({ formats: ["pdf417", "qr_code", "code_128", "code_39"] }).detect(frame);
+        const text = codes.map(c => c.rawValue).join(" ");
+        const ids = text.match(ID_REGEX);
+        if (ids) return useIds([...new Set(ids)], "barcode");
+      } catch (e) {}
+    }
+    if (!worker) { setText($("status"), "Loading text reader (first scan only)..."); worker = await Tesseract.createWorker("eng"); }
+    const { data: ocr } = await worker.recognize(frame);
+    useIds([...new Set(ocr.text.match(ID_REGEX) || [])], "text");
+  } catch (err) {
+    setText($("status"), "Scan failed: " + err.message + ". Type the ID instead.", "err");
+  } finally {
+    busy = false; $("scanBtn").disabled = !stream;
+  }
+}
+function useIds(ids, source) {
+  if (!ids.length) { setText($("status"), "No ID found. Move closer, improve the light, or type it.", "warn"); return; }
+  $("idInput").value = ids[0];
+  fillName();
+  setText($("status"), ids.length > 1 ? "Several numbers found (" + ids.join(", ") + "). Check the box." : "Found from " + source + ". Check it, then Mark present.", ids.length > 1 ? "warn" : "ok");
+}
+$("startBtn").addEventListener("click", startCamera);
+$("stopBtn").addEventListener("click", stopCamera);
+$("scanBtn").addEventListener("click", scan);
+
+/* ---------- Marking attendance ---------- */
+function fillName() {
+  const id = $("idInput").value.trim();
+  $("nameInput").value = data.roster[id] || "";
+}
+$("idInput").addEventListener("input", fillName);
+$("idInput").addEventListener("keydown", e => { if (e.key === "Enter") markPresent(); });
+
+function markPresent() {
+  const id = $("idInput").value.trim();
+  const name = $("nameInput").value.trim() || data.roster[id] || "";
+  if (!id) return setText($("msg"), "Enter or scan an ID first.", "err");
+  if (!data.current) return setText($("msg"), "Add a subject first.", "err");
+  if (data.records.some(r => r.id === id && r.subject === data.current && r.date === today()))
+    return setText($("msg"), id + " is already marked for " + data.current + " today.", "warn");
+  data.records.push({ id, name: name || "Unknown", subject: data.current, date: today(), time: nowTime() });
+  save(); renderTable();
+  setText($("msg"), "Marked " + (name || id) + " present in " + data.current + ".", "ok");
+  $("idInput").value = ""; $("nameInput").value = ""; $("idInput").focus();
+}
+$("markBtn").addEventListener("click", markPresent);
+
+/* ---------- Table and export ---------- */
+// One row per student per date. Subject columns show "Present" where marked.
+function buildRows(records) {
+  const map = new Map();
+  records.forEach(r => {
+    const key = r.date + "|" + r.id;
+    if (!map.has(key)) map.set(key, { date: r.date, time: r.time, name: r.name, id: r.id, subjects: {} });
+    const row = map.get(key);
+    row.subjects[r.subject] = true;
+    row.time = r.time;
+    if (r.name && r.name !== "Unknown") row.name = r.name;
+  });
+  return [...map.values()];
+}
+function renderTable() {
+  $("dateLabel").textContent = "· " + today();
+  const rows = buildRows(data.records.filter(r => r.date === today()));
+  $("thead").innerHTML = "<tr><th>Time</th><th>Name</th><th>ID Num</th>" +
+    data.subjects.map(s => "<th class='c'></th>").join("") + "</tr>";
+  // set subject header text safely
+  const ths = $("thead").querySelectorAll("th.c");
+  data.subjects.forEach((s, i) => ths[i].textContent = s);
+  $("tbody").innerHTML = "";
+  rows.forEach(r => {
+    const tr = document.createElement("tr");
+    const cells = [r.date + " " + r.time, r.name, r.id];
+    cells.forEach(t => { const td = document.createElement("td"); td.textContent = t; tr.appendChild(td); });
+    data.subjects.forEach(s => { const td = document.createElement("td"); td.className = "c"; td.textContent = r.subjects[s] ? "Present" : ""; tr.appendChild(td); });
+    $("tbody").appendChild(tr);
+  });
+  $("empty").style.display = rows.length ? "none" : "block";
+}
+function exportRows() {
+  const rows = buildRows(data.records);
+  const header = ["Time", "Name", "ID Num", ...data.subjects];
+  const body = rows.map(r => [r.date + " " + r.time, r.name, r.id, ...data.subjects.map(s => r.subjects[s] ? "Present" : "")]);
+  return [header, ...body];
+}
+$("excelBtn").addEventListener("click", () => {
+  if (typeof XLSX === "undefined") return setText($("msg"), "Excel library did not load. Check the internet connection.", "err");
+  const rows = exportRows();
+  if (rows.length < 2) return setText($("msg"), "Nothing to export yet.", "warn");
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rows), "Attendance");
+  XLSX.writeFile(wb, "attendance-" + new Date().toISOString().slice(0, 10) + ".xlsx");
+  setText($("msg"), "Excel file downloaded.", "ok");
+});
+$("copyBtn").addEventListener("click", async () => {
+  const text = exportRows().map(r => r.join("\t")).join("\n");
+  try { await navigator.clipboard.writeText(text); setText($("msg"), "Copied. Paste into Excel.", "ok"); }
+  catch (e) { setText($("msg"), "Copy blocked by the browser.", "err"); }
+});
+$("clearBtn").addEventListener("click", () => {
+  const n = data.records.filter(r => r.date === today()).length;
+  if (!n || !confirm("Clear today's " + n + " entries?")) return;
+  data.records = data.records.filter(r => r.date !== today());
+  save(); renderTable();
+});
+
+/* ---------- Init ---------- */
+renderSubjects(); updateRosterCount(); renderTable();
+</script>
+</body>
+</html>
